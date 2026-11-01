@@ -421,7 +421,10 @@ Error response from daemon: No such image: nginx:alpine
 本地之所以一直能跑，是因为**镜像早在两个月前就缓存了**，与 registry 是否可访问无关。
 
 **修法**：改用 `bitnamilegacy/minio:latest`，并且**不修改主 compose**，而是写一个叠加文件
-`deploy/compose.codespace.yml`（见第 12 节）。不改主文件的原因很具体：
+`deploy/compose.minio-patch.yml`（见第 12 节）。文件原名 `compose.codespace.yml`，后来改名 ——
+因为后续上真机时又撞了一次同样的问题：**这个补丁与 Codespaces 无关，任何没有 minio 镜像缓存的
+新机器都需要它**。名字里带 codespace 会让人在服务器上漏掉 `-f`，然后看到一模一样的 pull 失败。
+不改主文件的原因很具体：
 本地 `knowledge_minio_data` 卷里存着 2940 条文档的对象数据，换镜像/换挂载路径会让本地
 Milvus 挂到不匹配的布局上，现象就是"collection 全没了"。
 
@@ -616,8 +619,8 @@ cd /workspaces/agri-identify
 cp .env.example .env && nano .env      # 填入 key 与 MYSQL_*_PASSWORD
 docker compose --profile deploy config | head -20
 
-# 关键：叠加 minio 覆盖文件（见 7.6），而不是改主 compose
-docker compose -f docker-compose.yml -f deploy/compose.codespace.yml \
+# 关键：叠加 minio 补丁（见 7.6），而不是改主 compose
+docker compose -f docker-compose.yml -f deploy/compose.minio-patch.yml \
   --profile deploy up -d --build
 ```
 
@@ -628,7 +631,7 @@ docker compose -f docker-compose.yml -f deploy/compose.codespace.yml \
 Codespaces 里没有本地那 2940 条数据。要么灌少量数据验证链路：
 
 ```bash
-docker compose -f docker-compose.yml -f deploy/compose.codespace.yml exec app \
+docker compose -f docker-compose.yml -f deploy/compose.minio-patch.yml exec app \
   python crawler/bulk_ingest_agri.py --limit 20
 
 # 注意 refresh=true：core/catalog.py 有进程内缓存，之前查过空列表会把 [] 缓存住
@@ -713,4 +716,144 @@ curl -s https://<codespace>-80.app.github.dev/healthz     # {"ok":true}
 **结论**：练"应用容器化 + 反代 + 依赖编排"用 Codespaces 足够；
 练"服务器运维"（SSH、防火墙、安全组、开机自启）必须上真机。
 两者互补，不必二选一。
+
+---
+
+## 13. 真机部署实录（腾讯云 4C8G / Ubuntu 24.04 / 香港）
+
+同一份 compose 在裸机上跑通，全程只有三处与 Codespaces 不同。实测数据一并记下，作为基线。
+
+### 13.1 唯一必须改动的地方
+
+```bash
+docker compose -f docker-compose.yml -f deploy/compose.minio-patch.yml \
+  --profile deploy up -d --build
+```
+
+`-f deploy/compose.minio-patch.yml` **在服务器上同样不是可选项**。这个补丁解决的是
+"新机器没有 minio 镜像缓存"，与 Codespaces 无关 —— 原文件名 `compose.codespace.yml`
+会让人在这里漏掉 `-f`，然后看到与 7.6 完全一样的 pull 失败。故已改名。
+
+| 维度 | Codespaces | 云服务器 |
+|---|---|---|
+| 镜像缓存 | 每次重建都是空的 | 首次拉取后保留 |
+| 存储驱动 | `overlayfs`，且是 overlay-on-overlay | `overlayfs`，但单层 ext4 |
+| iptables | 需要手动 `-P FORWARD ACCEPT` | 默认 ACCEPT，无需处理 |
+| swap | 0 B | 自带 1.9 G，Milvus 启动更稳 |
+| 内存 | 7.8 G 但无 swap | 7.4 G + swap |
+
+### 13.2 CRLF：最贵的一个字符
+
+`.env` 从 Windows 传过去后，`docker compose up` 报：
+
+```
+error while interpolating services.mysql.environment.MYSQL_PASSWORD:
+  required variable MYSQL_PASSWORD is missing a value
+```
+
+但 `.env` 里明明写了这行。**根因是每行行尾多了 `\r`** —— compose 读到的值其实是
+`"xxx\r"`，对"是否为空"的判断因此失真（不同版本表现不同，也可能变成密码错误）。
+
+**判据（务必先跑这一条）**：
+
+```bash
+grep -c $'\r' ~/agri-agent/.env     # 大于 0 就是 CRLF
+sed -i 's/\r$//' ~/agri-agent/.env
+```
+
+**教训**：跨操作系统传文件后，先验换行符再看内容。这个坑的表现是"配置明明写了却说不存在"，
+会让人去怀疑 compose 版本、语法、变量名，唯独不怀疑一个不可见字符。
+
+### 13.3 裸机 Docker 29 的驱动名同样是 `overlayfs`
+
+```bash
+docker info --format '{{.Driver}}'    # overlayfs
+```
+
+Docker 29 默认启用 containerd 镜像存储，所以驱动名显示 `overlayfs` 而不是经典的 `overlay2`。
+**但这与 Codespaces 那次连环 `RWLayer nil` 不是一回事**：
+
+- Codespaces：dockerd 的 overlay 建在容器自己的 overlay 根上 → **套娃**，层元数据易错乱
+- 云服务器：overlay 直接建在 ext4 上 → 单层，稳定，是上游默认
+
+结论：真机上不要因为看到 `overlayfs` 就条件反射去关 snapshotter。
+判断依据是"底层文件系统是什么"，不是"驱动名是什么"。
+
+### 13.4 SSH 的两次误判
+
+**误判一：`kex_exchange_identification: Connection closed by remote host`**
+
+现象是 TCP 能建连、但版本号交换阶段被掐，`nc` 也拿不到 `SSH-2.0-...` banner，
+`auth.log` 里一条记录都没有。第一反应是"22 端口被封"或"服务器 sshd 挂了"。
+
+**实际原因是本地开着全局代理（TUN 模式），劫持了所有 TCP 连接。**
+
+判据只有一条，但非常好用：
+
+> **关掉代理就恢复 = 本地网络问题；关不关都一样 = 服务端或链路问题。**
+
+**误判二：`debug1: no pubkey loaded from xxx.pem` + `identity file ... type -1`**
+
+这是"没有对应的 `.pub` 伴生文件"的**正常提示**，不是密钥损坏。带 `-i` 指定私钥时几乎都会出现。
+真正的密钥问题会报 `Permission denied (publickey)`，两者容易混淆。
+
+**附带知识：Ubuntu 22.10+ 的 SSH 是 socket 激活的。**
+
+`systemctl status ssh` 会显示 `TriggeredBy: ● ssh.socket`。这种情况下
+**改 `/etc/ssh/sshd_config` 里的 `Port` 不生效** —— 监听由 `ssh.socket` 负责，必须改 unit：
+
+```bash
+sudo systemctl edit ssh.socket
+# [Socket]
+# ListenStream=
+# ListenStream=2222
+```
+
+`ListenStream=` 空行不能省，否则是"追加"而不是"替换"，结果两个端口都在听。
+
+### 13.5 并行工具调用改变了"次数上限"的语义
+
+trace 里能看到模型**每轮发两个并行检索**（两次 `knowledge_base_search` 的耗时几乎相同）：
+
+```
+ 3  knowledge_base_search    1066ms
+ 4  knowledge_base_search    1070ms
+ 6  knowledge_base_search     127ms
+ 7  knowledge_base_search     131ms
+```
+
+于是一次问答里的 8 次工具调用，实际只等于 **4 轮检索**。
+`MAX_TOOL_CALLS=8` 的真实含义因此是"允许 4 轮" —— 理解错这一点，会在调参时得出相反结论。
+
+### 13.6 性能基线（4C8G，300 篇 / 1655 chunks）
+
+| 指标 | 实测 |
+|---|---|
+| 7 容器常驻内存 | 约 890 MiB / 7.4 GiB |
+| 检索耗时（缓存/BM25 命中） | 127–310 ms |
+| 检索耗时（向量召回 + rerank） | 5.2–5.6 s |
+| 端到端一次问答 | **51 s / 66 s** |
+| 每次问答的检索次数 | 3–8 次 |
+| 结束状态 | 均为 `stop_reason: null`、`partial: false` |
+
+两个值得注意的点：
+
+1. **检索延迟差 40 倍**。127 ms 与 5.2 s 不是抖动，是两条路径（缓存命中 vs 全量向量+rerank）。
+   演示时若被问"为什么有时快有时慢"，答案在这里。
+2. **66 s 已逼近 `WALL_CLOCK_S=90`**。演示环境建议临时调到 150，
+   否则一个稍微复杂的问题就会撞墙钟，用户拿到的是被截断的回答。
+
+### 13.7 演示前的最小检查清单
+
+```bash
+docker compose -f docker-compose.yml -f deploy/compose.minio-patch.yml ps   # 7 个 Up，4 个 healthy
+curl -s http://<公网IP>/healthz                                            # {"ok":true}
+curl -s "http://localhost/kb/crops?refresh=true" -H "Authorization: Bearer $TOKEN" | head -c 200
+# 看 trace：应出现 knowledge_base_search（而不是只有 web_search 兜底）
+docker compose -f docker-compose.yml -f deploy/compose.minio-patch.yml exec app \
+  tail -n 20 traces/$(date +%F).jsonl | grep -o '"tool": "[^"]*"'
+```
+
+最后一条里注意 **`"tool": "` 冒号后有空格** —— trace 由 `json.dumps()` 写出，默认分隔符带空格，
+正则按实际输出写，不要凭印象。
 

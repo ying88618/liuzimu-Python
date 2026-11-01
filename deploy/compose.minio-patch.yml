@@ -1,14 +1,18 @@
-# Codespace 专用覆盖文件：只替换 minio，其余服务沿用 docker-compose.yml。
+# MinIO 镜像替换补丁（Codespace 与云服务器通用）。
 #
 # 起因：minio/minio 已从 Docker Hub 下架（repository does not exist），
 #      quay.io/minio/minio 返回 401 需要认证。本地之所以能跑，是因为镜像早已缓存。
+#      换句话说：**任何一台新机器都会撞上这个问题**，与是不是 Codespaces 无关。
+#      本文件原名 compose.codespace.yml，改名是为了避免"只有云端要用"的误解。
 #
-# 用法（只在云端用，不要和本地那套混）：
-#   docker compose -f docker-compose.yml -f deploy/compose.codespace.yml --profile deploy up -d
+# 用法（Codespace / 云服务器 / 任何没有 minio 镜像缓存的环境）：
+#   docker compose -f docker-compose.yml -f deploy/compose.minio-patch.yml \
+#     --profile deploy up -d
 #
 # 为什么单独一个文件而不是改主 compose：
 #   本地 WSL 的 knowledge_minio_data 卷里存着 2940 条文档的对象数据（旧镜像布局），
 #   改主文件会让本地重启时挂到不匹配的路径上，现象是"collection 全没了"。
+#   同理，已经在跑的环境不该为一个镜像替换去动主文件的挂载语义。
 
 services:
   minio:
